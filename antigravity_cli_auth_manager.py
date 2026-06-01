@@ -20,9 +20,122 @@ from datetime import datetime, timezone, timedelta
 # --- Configuration Paths ---
 GEMINI_DIR = Path(os.path.expanduser("~/.gemini/antigravity-cli"))
 PROFILES_DIR = GEMINI_DIR / "auth_profiles"
-ACCOUNTS_JSON = GEMINI_DIR / "google_accounts.json"
-CREDS_FILE = GEMINI_DIR / "antigravity-oauth-token"
+ACCOUNTS_JSON = Path.home() / ".gemini" / "google_accounts.json"
+CREDS_FILE = Path.home() / ".gemini" / "oauth_creds.json"
 DATA_FILE = GEMINI_DIR / ".achange_data.json"
+QUOTA_TIMEOUT = 3
+
+# --- Keyring Helpers ---
+KEYRING_SERVICE = "gemini"
+KEYRING_USER = "antigravity"
+KEYRING_LABEL = "Password for 'antigravity' on 'gemini'"
+
+RESTART_FLAG = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "agy_restart")
+
+def _get_keyring_collection():
+    import secretstorage
+    conn = secretstorage.dbus_init()
+    return conn, secretstorage.get_default_collection(conn)
+
+def store_creds_in_keyring(creds_dict):
+    """Store credentials dict in the system keyring (how agy reads them)."""
+    try:
+        conn, collection = _get_keyring_collection()
+        try:
+            existing = next(collection.search_items(
+                {"service": KEYRING_SERVICE, "username": KEYRING_USER}
+            ), None)
+            if existing:
+                existing.delete()
+        except:
+            pass
+        collection.create_item(
+            KEYRING_LABEL,
+            {"service": KEYRING_SERVICE, "username": KEYRING_USER},
+            json.dumps(creds_dict, indent=2).encode(),
+            replace=True,
+        )
+        conn.close()
+        return True
+    except Exception as e:
+        print(f"{UI.RED}[Error] Failed to write to keyring: {e}{UI.RESET}", file=sys.stderr)
+        return False
+
+def read_creds_from_keyring():
+    """Read credentials dict from the system keyring."""
+    try:
+        conn, collection = _get_keyring_collection()
+        items = list(collection.search_items(
+            {"service": KEYRING_SERVICE, "username": KEYRING_USER}
+        ))
+        conn.close()
+        if items:
+            secret = items[0].get_secret()
+            if secret:
+                return json.loads(secret)
+    except:
+        pass
+    return None
+
+def _find_agy_parent():
+    """Walk up the process tree to find an agy parent PID."""
+    try:
+        pid = os.getpid()
+        for _ in range(10):
+            try:
+                with open(f"/proc/{pid}/comm", "r") as f:
+                    comm = f.read().strip()
+                if comm == "agy":
+                    return pid
+                with open(f"/proc/{pid}/status", "r") as f:
+                    for line in f:
+                        if line.startswith("PPid:"):
+                            pid = int(line.split()[1])
+                            break
+                if pid <= 1:
+                    break
+            except:
+                break
+    except:
+        pass
+    return None
+
+
+def _trigger_restart():
+    """Write restart flag and fork a helper to kill agy after a delay."""
+    try:
+        Path(RESTART_FLAG).write_text("1")
+    except Exception as e:
+        print(f"[Restart] Failed to write flag: {e}", file=sys.stderr)
+        return
+
+    pid = _find_agy_parent()
+    if not pid:
+        print("[Restart] No agy parent found", file=sys.stderr)
+        return
+
+    child = os.fork()
+    if child == 0:
+        try:
+            os.setsid()
+            # Close all inherited fds so agy's pipe closes when parent exits
+            for fd in range(3, 256):
+                try:
+                    os.close(fd)
+                except:
+                    pass
+            time.sleep(0.2)
+            try:
+                with open(f"/proc/{pid}/comm") as f:
+                    if f.read().strip() != "agy":
+                        return
+            except:
+                return
+            os.kill(pid, 15)
+        except:
+            pass
+        os._exit(0)
+
 
 # --- Default Configuration ---
 DEFAULT_CONFIG = {
@@ -39,7 +152,6 @@ DEFAULT_CONFIG = {
         "threshold": 10,
         "max_retries": 3,
         "notify_on_switch": True,
-        "auto_restart": False,
         "cache_minutes": 3
     }
 }
@@ -106,7 +218,6 @@ LANG = {
         "strategy_invalid": "Invalid strategy",
         "manage_pool": "Manage Account Pool",
         "toggle_auto": "Toggle Auto-Switch",
-        "toggle_restart": "Toggle Auto-Restart",
         "config_details": "View Detailed Config",
         "current_val": "Current value",
         "new_val": "Enter new value (empty to cancel)",
@@ -194,7 +305,6 @@ LANG = {
         "strategy_invalid": "无效的策略名称",
         "manage_pool": "管理账号池",
         "toggle_auto": "开启/关闭自动切换",
-        "toggle_restart": "开启/关闭自动重启",
         "config_details": "查看详细配置",
         "current_val": "当前值",
         "new_val": "请输入新值 (留空取消)",
@@ -385,12 +495,52 @@ def fast_switch(target_arg, silent=False):
         curr_dir = PROFILES_DIR / current_active
         curr_dir.mkdir(parents=True, exist_ok=True)
         if CREDS_FILE.exists():
-            shutil.copy2(CREDS_FILE, curr_dir / "antigravity-oauth-token")
+            with open(CREDS_FILE, 'r', encoding='utf-8') as f:
+                agy_creds = json.load(f)
+            wrapped = {
+                "token": {
+                    "access_token": agy_creds.get("access_token"),
+                    "token_type": agy_creds.get("token_type", "Bearer"),
+                    "refresh_token": agy_creds.get("refresh_token"),
+                },
+                "auth_method": "consumer",
+            }
+            if agy_creds.get("expiry_date"):
+                wrapped["token"]["expiry"] = datetime.fromtimestamp(
+                    agy_creds["expiry_date"] / 1000, tz=timezone.utc
+                ).isoformat().replace("+00:00", "") + "Z"
+            for field in ("id_token", "scope"):
+                if field in agy_creds:
+                    wrapped[field] = agy_creds[field]
+            with open(curr_dir / "antigravity-oauth-token", 'w', encoding='utf-8') as f:
+                json.dump(wrapped, f, indent=2)
 
     # Perform switch
     try:
         GEMINI_DIR.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(target_creds, CREDS_FILE)
+        with open(target_creds, 'r', encoding='utf-8') as f:
+            wrapped = json.load(f)
+        token = wrapped.get("token", {})
+        agy_creds = {
+            "access_token": token.get("access_token"),
+            "refresh_token": token.get("refresh_token"),
+            "token_type": token.get("token_type", "Bearer"),
+            "scope": wrapped.get("scope", "https://www.googleapis.com/auth/userinfo.email openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.profile"),
+        }
+        if token.get("expiry"):
+            try:
+                exp_str = token["expiry"].replace("Z", "+00:00")
+                exp_dt = datetime.fromisoformat(exp_str)
+                agy_creds["expiry_date"] = int(exp_dt.timestamp() * 1000)
+            except:
+                pass
+        if "id_token" in wrapped:
+            agy_creds["id_token"] = wrapped["id_token"]
+        with open(CREDS_FILE, 'w', encoding='utf-8') as f:
+            json.dump(agy_creds, f, indent=2)
+        # Also store in system keyring (actual agy auth source)
+        if not silent:
+            store_creds_in_keyring(wrapped)
     except OSError as e:
         if not silent:
             print(f"{UI.RED}[Error] Switch failed: {e}{UI.RESET}")
@@ -414,7 +564,7 @@ def fast_switch(target_arg, silent=False):
 
     if not silent:
         print(f"{UI.GREEN}[OK] Switched to {target_email}{UI.RESET}")
-        print(f"{UI.YELLOW}[Note] Please press Ctrl+C to exit and run `agy -c -i 继续` to resume.{UI.RESET}")
+        _trigger_restart()
     return target_email
 
 def switch_next(silent=False):
@@ -483,17 +633,7 @@ def list_status():
         print("  (No profiles found)")
 
     print(f"  {UI.line('-', 40)}")
-    
-    # Usage
-    print(f"\n  {UI.BOLD}{t('usage')}:{UI.RESET}")
-    print(f"  achange                    List accounts")
-    print(f"  achange <number|email>     Switch account")
-    print(f"  achange next               Switch to next account")
-    print(f"  achange menu               Interactive menu")
-    print(f"  achange pool               Manage account pool")
-    print(f"  achange strategy [name]    View/set strategy")
-    print(f"  achange config [key] [val] View/set config")
-    print(f"  achange uninstall          Uninstall this tool")
+    print(f"  Total: {len(profiles)} accounts")
     print(f"\n{UI.CYAN}{UI.line('=')}{UI.RESET}\n")
 
 def handle_strategy(args):
@@ -581,7 +721,7 @@ def handle_config(args):
         return
     
     key = args[0].lower()
-    valid_keys = ["enabled", "strategy", "model_pattern", "threshold", "max_retries", "notify_on_switch", "auto_restart", "cache_minutes"]
+    valid_keys = ["enabled", "strategy", "model_pattern", "threshold", "max_retries", "notify_on_switch", "cache_minutes"]
     
     if key not in valid_keys:
         print(f"{UI.RED}[Error] Invalid config key: {key}{UI.RESET}")
@@ -595,7 +735,7 @@ def handle_config(args):
     value = args[1]
     
     # Type conversion
-    if key in ["enabled", "notify_on_switch", "auto_restart"]:
+    if key in ["enabled", "notify_on_switch"]:
         value = value.lower() in ["true", "1", "yes", "on"]
     elif key in ["threshold", "max_retries", "cache_minutes"]:
         try:
@@ -623,18 +763,12 @@ def handle_pool(args):
             print(f"  {UI.YELLOW}({t('no_profiles')}){UI.RESET}")
         else:
             for idx, p in enumerate(profiles):
-                if p == active:
-                    status = f"{UI.GREEN}● {t('active')}{UI.RESET}"
-                else:
-                    status = f"{UI.DIM}○ {t('standby')}{UI.RESET}"
-                print(f"  {idx + 1:02d}. {p:35s} {status}")
+                marker = f"{UI.GREEN}[*]{UI.RESET}" if p == active else "[ ]"
+                print(f"  {idx + 1:02d}. {marker} {p}")
         
         print(f"{UI.line('-', 50)}")
-        print(f"  {t('total')}: {UI.CYAN}{len(profiles)}{UI.RESET}")
-        print(f"\n{UI.BOLD}{t('usage')}:{UI.RESET}")
-        print(f"  achange pool login            {t('pool_login')}")
-        print(f"  achange pool remove <n>       {t('pool_remove')}")
-        print(f"  achange pool import <path>    {t('pool_import')}")
+        print(f"  Total: {len(profiles)} accounts")
+        print(f"  {t('usage')}: achange pool login | remove <n> | import <path>")
         return
     
     subcmd = args[0].lower()
@@ -770,7 +904,9 @@ def import_account(args):
                         "expiry": expiry or ((datetime.now(timezone.utc) + timedelta(hours=1)).isoformat() + "Z")
                     },
                     "auth_method": creds.get("auth_method", "consumer"),
-                    "email": email
+                    "email": email,
+                    "id_token": creds.get("id_token"),
+                    "scope": creds.get("scope", "https://www.googleapis.com/auth/userinfo.email openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.profile")
                 }
                 with open(profile_dir / "antigravity-oauth-token", 'w', encoding='utf-8') as f:
                     json.dump(standard_creds, f, indent=2)
@@ -778,7 +914,7 @@ def import_account(args):
             print(f"{UI.GREEN}[OK] Imported: {email}{UI.RESET}")
             imported += 1
             if not get_active_account():
-                switch_to_account(email)
+                fast_switch(email)
                 
         except Exception as e:
             print(f"{UI.RED}[Error] Import failed for {email}: {e}{UI.RESET}")
@@ -890,7 +1026,9 @@ def login_account(args):
                 "refresh_token": tokens.get("refresh_token"),
                 "expiry": expiry_iso
             },
-            "auth_method": "consumer"
+            "auth_method": "consumer",
+            "id_token": tokens.get("id_token"),
+            "scope": tokens.get("scope", "https://www.googleapis.com/auth/userinfo.email openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.profile")
         }
         
         profile_dir = PROFILES_DIR / email
@@ -925,10 +1063,6 @@ def interactive_menu():
         print(f"  {t('strategy')}       : {UI.CYAN}{auto_switch.get('strategy', 'claude-and-gemini3.5')}{UI.RESET}")
         print(f"  {t('threshold')}      : {UI.YELLOW}{auto_switch.get('threshold', 10)}%{UI.RESET}")
         
-        is_restart = auto_switch.get('auto_restart', False)
-        restart_text = t('enabled') if is_restart else t('disabled')
-        print(f"  Auto-Restart      : {UI.GREEN if is_restart else UI.RED}{restart_text}{UI.RESET}")
-
         print(f"\n  {UI.BOLD}{t('menu')}:{UI.RESET}")
         print(f"  {UI.line('-', 40)}")
         print(f"  {UI.CYAN}1{UI.RESET}. {t('switch_account')}")
@@ -936,12 +1070,11 @@ def interactive_menu():
         print(f"  {UI.CYAN}3{UI.RESET}. {t('change_strategy')}")
         print(f"  {UI.CYAN}4{UI.RESET}. {t('manage_pool')}")
         print(f"  {UI.CYAN}5{UI.RESET}. {t('toggle_auto')}")
-        print(f"  {UI.CYAN}6{UI.RESET}. {t('toggle_restart')}")
         print(f"  {UI.CYAN}0{UI.RESET}. {t('exit')}")
         print(f"  {UI.line('-', 40)}")
 
         try:
-            choice = input(f"\n  {t('enter_choice')} (0-6): ").strip()
+            choice = input(f"\n  {t('enter_choice')} (0-5): ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
             break
@@ -997,10 +1130,6 @@ def interactive_menu():
             handle_config(["enabled", "false" if is_enabled else "true"])
             time.sleep(1)
 
-        elif choice == "6":
-            handle_config(["auto_restart", "false" if is_restart else "true"])
-            time.sleep(1)
-
 # --- Main CLI Router ---
 def main():
     if os.name == 'nt':
@@ -1034,6 +1163,8 @@ def main():
         list_status()
     elif command == "quota":
         run_quota_api_client()
+    elif command == "usage":
+        show_all_usage()
     elif command == "uninstall":
         # We delegate uninstall to install.py --uninstall
         installer_script = GEMINI_DIR / "install.py"
@@ -1073,7 +1204,7 @@ def run_quota_pre_check():
     QUOTA_USER_AGENT = "antigravity-cli"
 
     GEMINI_DIR = Path(os.path.expanduser("~/.gemini/antigravity-cli"))
-    OAUTH_CREDS_FILE = GEMINI_DIR / "antigravity-oauth-token"
+    OAUTH_CREDS_FILE = Path.home() / ".gemini" / "oauth_creds.json"
     AUTH_DATA_FILE = GEMINI_DIR / ".achange_data.json"
     DATA_FILE = GEMINI_DIR / ".achange_data.json"
     MANAGER_SCRIPT = GEMINI_DIR / "antigravity_cli_auth_manager.py"
@@ -1194,16 +1325,31 @@ def run_quota_pre_check():
 
 
     def load_oauth_token():
-        """Load OAuth access token from credentials file."""
-        if not OAUTH_CREDS_FILE.exists():
-            return None
-        
+        """Load OAuth access token from system keyring."""
         try:
-            with open(OAUTH_CREDS_FILE, 'r', encoding='utf-8') as f:
-                creds = json.load(f)
-            return creds.get("token", {}).get("access_token")
+            import secretstorage
+            conn = secretstorage.dbus_init()
+            collection = secretstorage.get_default_collection(conn)
+            items = list(collection.search_items(
+                {"service": "gemini", "username": "antigravity"}
+            ))
+            conn.close()
+            if items:
+                secret = items[0].get_secret()
+                if secret:
+                    creds = json.loads(secret)
+                    return creds.get("token", {}).get("access_token")
         except:
-            return None
+            pass
+        # Fallback: try file
+        if OAUTH_CREDS_FILE.exists():
+            try:
+                with open(OAUTH_CREDS_FILE, 'r', encoding='utf-8') as f:
+                    creds = json.load(f)
+                return creds.get("token", {}).get("access_token") or creds.get("access_token")
+            except:
+                pass
+        return None
 
 
     def call_api(endpoint, access_token, payload):
@@ -1410,8 +1556,16 @@ def run_quota_pre_check():
             
             if result.returncode == 0:
                 log("Account switched successfully", "INFO")
-                if QUOTA_CACHE_FILE.exists():
-                    QUOTA_CACHE_FILE.unlink()
+                # Clear quota cache so next check fetches fresh data
+                if DATA_FILE.exists():
+                    try:
+                        with open(DATA_FILE, 'r', encoding='utf-8') as f:
+                            state = json.load(f)
+                        state.pop("quota_cache", None)
+                        with open(DATA_FILE, 'w', encoding='utf-8') as f:
+                            json.dump(state, f, indent=2)
+                    except Exception as e:
+                        log(f"Failed to clear quota cache: {e}", "DEBUG")
                 return True
             else:
                 log(f"Account switch failed: {result.stderr}", "ERROR")
@@ -1465,7 +1619,7 @@ def run_quota_pre_check():
                 f"⚡ **账号已自动切换** | Account Auto-Switched\n"
                 f"   检测到配额不足: {reason}\n"
                 f"   Detected low quota, switched to next account.\n"
-                f"   ⚠️ **请重启 CLI 生效** | Please restart CLI to apply changes."
+                f" 🔄 **正在重启** | Restarting..."
             )
         else:
             output["systemMessage"] = (
@@ -1506,8 +1660,7 @@ def run_quota_auto_switch():
             "model_pattern": "(gemini-3.5.*|claude.*)",
             "threshold": 10,
             "max_retries": 3,
-            "notify_on_switch": True,
-            "auto_restart": False
+            "notify_on_switch": True
         }
     }
 
@@ -1688,38 +1841,6 @@ def run_quota_auto_switch():
                 }
                 print(json.dumps(result))
                 
-                # --- AUTO-RESTART LOGIC ---
-                if auto_switch.get("auto_restart", False):
-                    try:
-                        # Determine current PID (likely python script itself)
-                        target_pid = os.getppid()
-                        
-                        restart_script = GEMINI_DIR / "restart_helper.py"
-                        if not restart_script.exists():
-                            script_dir = Path(__file__).parent
-                            restart_script = script_dir / "restart_helper.py"
-                            
-                        if restart_script.exists():
-                            log(f"[Auto-Restart] Triggering restart for PID {target_pid}...")
-                            
-                            if sys.platform == "win32":
-                                subprocess.Popen(
-                                    [sys.executable, str(restart_script), "--pid", str(target_pid), "--delay", "3", "--resume-prompt", "继续"],
-                                    creationflags=0x00000008,
-                                    close_fds=True
-                                )
-                            else:
-                                subprocess.Popen(
-                                    [sys.executable, str(restart_script), "--pid", str(target_pid), "--delay", "3", "--resume-prompt", "继续"],
-                                    start_new_session=True,
-                                    close_fds=True
-                                )
-                        else:
-                            log(f"[Auto-Restart] Helper script not found: {restart_script}")
-                            
-                    except Exception as restart_err:
-                        log(f"[Auto-Restart] Failed to trigger: {restart_err}")
-                # --------------------------
 
                 sys.exit(0)
             else:
@@ -1735,107 +1856,376 @@ def run_quota_auto_switch():
 
     main()
 
-def run_restart_helper():
-    #!/usr/bin/env python3
-    """
-    Antigravity CLI Restart Helper
-    Terminates the parent Antigravity CLI process and spawns a new instance.
-    """
-    import os
-    import sys
-    import time
-    import subprocess
-    import argparse
-    import shutil
-    from pathlib import Path
 
-    def restart_agy(pid, delay, resume_prompt=None):
-        """
-        1. Wait for `delay` seconds.
-        2. Kill process `pid`.
-        3. Start new 'agy' process.
-        """
-        print(f"[Restart Helper] Waiting {delay}s before restart...", file=sys.stderr)
-        time.sleep(delay)
-        
-        # 1. Kill the old process
-        print(f"[Restart Helper] Terminating PID: {pid}...", file=sys.stderr)
+# ── Per-account usage helpers ─────────────────────────────────────────
+
+QUOTA_API_ENDPOINTS = [
+    "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:fetchAvailableModels",
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+    "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+]
+CODE_ASSIST_ENDPOINT = "https://daily-cloudcode-pa.sandbox.googleapis.com"
+CODE_ASSIST_API_VERSION = "v1internal"
+QUOTA_USER_AGENT = "antigravity-cli"
+
+
+def _code_assist_platform():
+    import platform
+    machine = platform.machine().lower()
+    arch = "AMD64" if machine in ("x86_64", "amd64") else "ARM64" if machine in ("arm64", "aarch64") else "PLATFORM_UNSPECIFIED"
+    if arch == "PLATFORM_UNSPECIFIED":
+        return arch
+    if sys.platform == "win32":
+        return "WINDOWS_AMD64" if arch == "AMD64" else "PLATFORM_UNSPECIFIED"
+    if sys.platform == "darwin":
+        return f"DARWIN_{arch}"
+    if sys.platform.startswith("linux"):
+        return f"LINUX_{arch}"
+    return "PLATFORM_UNSPECIFIED"
+
+
+def _refresh_access_token(refresh_token):
+    """Exchange a refresh token for a fresh access token using the Google OAuth endpoint.
+    Returns (access_token, None) on success or (None, error_msg) on failure."""
+    try:
+        r = requests.post(GOOGLE_TOKEN_URL, data={
+            "client_id": GOOGLE_CLIENT_ID,
+            "client_secret": GOOGLE_CLIENT_SECRET,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        }, timeout=30)
+        r.raise_for_status()
+        data = r.json()
+        return data.get("access_token"), None
+    except requests.RequestException as e:
+        detail = _fmt_req_exc(e)
+        if isinstance(e, requests.HTTPError) and e.response is not None:
+            try:
+                body = e.response.json()
+                desc = body.get("error_description", body.get("error", ""))
+                if desc:
+                    detail = f"{detail} ({desc})"
+            except Exception:
+                pass
+        return None, detail
+    arch = "AMD64" if machine in ("x86_64", "amd64") else "ARM64" if machine in ("arm64", "aarch64") else "PLATFORM_UNSPECIFIED"
+    if arch == "PLATFORM_UNSPECIFIED":
+        return arch
+    if sys.platform == "win32":
+        return "WINDOWS_AMD64" if arch == "AMD64" else "PLATFORM_UNSPECIFIED"
+    if sys.platform == "darwin":
+        return f"DARWIN_{arch}"
+    if sys.platform.startswith("linux"):
+        return f"LINUX_{arch}"
+    return "PLATFORM_UNSPECIFIED"
+
+
+def _fmt_req_exc(e):
+    """Format a requests.RequestException into a short string."""
+    if isinstance(e, requests.Timeout):
+        return "timeout"
+    if isinstance(e, requests.ConnectionError):
+        return "connection error"
+    if isinstance(e, requests.HTTPError):
+        return f"HTTP {e.response.status_code}" if e.response is not None else "HTTP error"
+    return str(e).split(":")[0].strip() or str(e)[:60]
+
+
+def _fetch_account_quota(access_token, timeout=QUOTA_TIMEOUT):
+    """Fetch project info + quota data for a single access token.
+    Returns (project_id, tier_label, quota_response, None) on success,
+    (None, None, None, error_msg) on failure."""
+    try:
+        r = requests.post(
+            f"{CODE_ASSIST_ENDPOINT}/{CODE_ASSIST_API_VERSION}:loadCodeAssist",
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+            json={"metadata": {"ideType": "GEMINI_CLI", "platform": _code_assist_platform(), "pluginType": "GEMINI"}},
+            timeout=timeout,
+        )
+        r.raise_for_status()
+        load_result = r.json()
+    except requests.RequestException as e:
+        return (None, None, None, f"loadCodeAssist: {_fmt_req_exc(e)}")
+
+    project_id = load_result.get("cloudaicompanionProject")
+    if not project_id:
+        return (None, None, None, "no project_id in response")
+
+    tier = load_result.get("currentTier", {})
+    tier_label = f"{tier.get('name', 'unknown')} ({tier.get('id', '?')})"
+
+    payload = {"project": project_id}
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Content-Type": "application/json",
+        "User-Agent": QUOTA_USER_AGENT,
+    }
+    quota_response = None
+    last_error = None
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    def _try_ep(ep):
         try:
-            if sys.platform == "win32":
-                subprocess.run(["taskkill", "/F", "/PID", str(pid)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            else:
-                os.kill(pid, 15) # SIGTERM
+            r = requests.post(ep, headers=headers, json=payload, timeout=timeout)
+            if r.status_code == 403:
+                r = requests.post(ep, headers=headers, json={}, timeout=timeout)
+            if r.status_code in (429, 500, 502, 503, 504):
+                return None
+            r.raise_for_status()
+            return r.json()
+        except requests.RequestException as e:
+            return _fmt_req_exc(e)
+
+    executor = ThreadPoolExecutor(max_workers=3)
+    fs = {executor.submit(_try_ep, ep): ep for ep in QUOTA_API_ENDPOINTS}
+    try:
+        for f in as_completed(fs):
+            result = f.result()
+            if result is None:
+                continue
+            if isinstance(result, dict):
+                quota_response = result
+                break
+            last_error = result
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    if quota_response is None:
+        return (None, None, None, last_error or "all quota endpoints failed")
+    return (project_id, tier_label, quota_response, None)
+
+
+def _reauthenticate_account(email):
+    """Run OAuth flow to re-authenticate a specific account."""
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        port = s.getsockname()[1]
+
+    redirect_uri = f"http://localhost:{port}/oauth2callback"
+    from urllib.parse import urlencode
+    auth_params = {
+        "redirect_uri": redirect_uri,
+        "access_type": "offline",
+        "scope": " ".join(GOOGLE_SCOPES),
+        "state": os.urandom(32).hex(),
+        "response_type": "code",
+        "client_id": GOOGLE_CLIENT_ID,
+        "prompt": "select_account"
+    }
+    auth_url = f"{GOOGLE_AUTH_URL}?{urlencode(auth_params)}"
+
+    print(f"     Opening browser for {UI.CYAN}{email}{UI.RESET}...")
+    server = HTTPServer(('127.0.0.1', port), OAuthCallbackHandler)
+    server.auth_code = None
+    webbrowser.open(auth_url)
+
+    print(f"     {UI.YELLOW}Waiting for authentication...{UI.RESET}")
+    try:
+        server.handle_request()
+    except KeyboardInterrupt:
+        print(f"     {UI.RED}Cancelled.{UI.RESET}")
+        return
+
+    if not server.auth_code:
+        print(f"     {UI.RED}Failed to capture auth code.{UI.RESET}")
+        return
+
+    try:
+        r = requests.post(GOOGLE_TOKEN_URL, data={
+            "client_id": GOOGLE_CLIENT_ID,
+            "client_secret": GOOGLE_CLIENT_SECRET,
+            "code": server.auth_code,
+            "redirect_uri": redirect_uri,
+            "grant_type": "authorization_code",
+        }, headers={"User-Agent": "vscode/1.92.2"})
+        r.raise_for_status()
+        tokens = r.json()
+
+        access_token = tokens.get("access_token")
+        user_resp = requests.get(GOOGLE_USERINFO_URL, headers={"Authorization": f"Bearer {access_token}", "User-Agent": "vscode/1.92.2"})
+        user_resp.raise_for_status()
+        new_email = user_resp.json().get("email")
+        if not new_email:
+            print(f"     {UI.RED}Could not retrieve email.{UI.RESET}")
+            return
+
+        expiry_iso = (datetime.now(timezone.utc) + timedelta(seconds=tokens.get("expires_in", 3600))).isoformat().replace("+00:00", "") + "Z"
+        creds_obj = {
+            "token": {
+                "access_token": access_token,
+                "token_type": "Bearer",
+                "refresh_token": tokens.get("refresh_token"),
+                "expiry": expiry_iso
+            },
+            "auth_method": "consumer",
+            "id_token": tokens.get("id_token"),
+            "scope": tokens.get("scope", "https://www.googleapis.com/auth/userinfo.email openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.profile")
+        }
+
+        profile_dir = PROFILES_DIR / new_email
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        with open(profile_dir / "antigravity-oauth-token", "w", encoding="utf-8") as f:
+            json.dump(creds_obj, f, indent=2)
+
+        print(f"     {UI.GREEN}Re-authenticated: {UI.BOLD}{new_email}{UI.RESET}")
+    except Exception as e:
+        print(f"     {UI.RED}OAuth failed: {e}{UI.RESET}")
+
+
+def show_all_usage():
+    """Show quota/usage for every configured account."""
+    profiles = get_profiles()
+    if not profiles:
+        print(f"{UI.RED}[Error] No profiles found.{UI.RESET}")
+        return
+
+    lang = get_lang()
+    nl = "\n"
+    print()
+    print("=" * 74)
+    print("📊  Account Usage Overview" if lang == "en" else "📊  账号使用概览")
+    print("=" * 74)
+
+    for i, email in enumerate(profiles, 1):
+        profile_dir = PROFILES_DIR / email
+        creds_file = profile_dir / "antigravity-oauth-token"
+        if not creds_file.exists():
+            print(f"{nl}{i:02d}. {UI.YELLOW}{email}{UI.RESET}  — no credentials file")
+            continue
+
+        try:
+            with open(creds_file, "r", encoding="utf-8") as f:
+                wrapped = json.load(f)
+            token_obj = wrapped.get("token", {})
+            access_token = token_obj.get("access_token")
+            if not access_token:
+                print(f"{nl}{i:02d}. {UI.YELLOW}{email}{UI.RESET}  — no access token")
+                continue
         except Exception as e:
-            print(f"[Restart Helper] Failed to kill process {pid}: {e}", file=sys.stderr)
+            print(f"{nl}{i:02d}. {UI.RED}{email}{UI.RESET}  — error reading creds: {e}")
+            continue
 
-        time.sleep(0.5)  # Give the process a moment to exit cleanly
+        active = get_active_account()
+        active_tag = f"  {UI.GREEN}[active]{UI.RESET}" if email == active else ""
+        print(f"{nl}{i:02d}. {UI.CYAN}{email}{UI.RESET}{active_tag}")
 
-        # 2. Find the controlling TTY of the killed process (to attach to)
-        tty_path = None
-        try:
-            # /proc/<pid>/fd/0 -> symlink to the TTY the process was using
-            fd0 = os.readlink(f"/proc/{pid}/fd/0")
-            if fd0.startswith("/dev/"):
-                tty_path = fd0
-        except Exception:
-            pass
+        def _status(msg):
+            print(f"\r     ⟳ {msg:<50}\r", end="", flush=True)
 
-        # 3. Start new instance
-        print(f"[Restart Helper] Starting new Antigravity CLI...", file=sys.stderr)
-        try:
-            agy_cmd = shutil.which("agy") or "/home/openclaw/.local/bin/agy"
-            if not Path(agy_cmd).exists():
-                print("[Restart Helper] Antigravity CLI not found; restart skipped.", file=sys.stderr)
-                return
+        _status("fetching...")
 
-            # Build argument list
-            agy_args = [agy_cmd, "-c"]
-            if resume_prompt:
-                agy_args += ["-i", resume_prompt]
+        expiry_str = token_obj.get("expiry")
+        needs_refresh = False
+        if expiry_str:
+            try:
+                exp_dt = datetime.fromisoformat(expiry_str.replace("Z", "+00:00"))
+                if datetime.now(timezone.utc) >= exp_dt - timedelta(seconds=60):
+                    needs_refresh = True
+            except Exception:
+                needs_refresh = True
+        else:
+            needs_refresh = True
 
-            if sys.platform == "win32":
-                env = os.environ.copy()
-                subprocess.Popen(
-                    ["cmd.exe", "/c", "start"] + agy_args,
-                    env=env,
-                    close_fds=True
-                )
+        if needs_refresh:
+            refresh_token = token_obj.get("refresh_token")
+            if refresh_token:
+                new_token, _ = _refresh_access_token(refresh_token)
+                if new_token:
+                    access_token = new_token
+
+        result = _fetch_account_quota(access_token)
+        if result[0] is None and "401" in str(result[3]):
+            _status("401 — refreshing token...")
+            refresh_token = token_obj.get("refresh_token")
+            if not refresh_token:
+                print(f"\r     ❌ no refresh token — {result[3]}")
+                continue
+            new_token, refresh_err = _refresh_access_token(refresh_token)
+            if new_token:
+                _status("retrying fetch...")
+                result = _fetch_account_quota(new_token)
             else:
-                # Try to open a new terminal window on Linux/macOS
-                if sys.platform == "darwin":
-                    # macOS Terminal
-                    script = f'tell app "Terminal" to do script "{" ".join(agy_args)}"'
-                    subprocess.Popen(["osascript", "-e", script])
+                print(f"\r     ❌ {result[3]} — refresh: {refresh_err}")
+                print(f"\r     ? Login again for {UI.CYAN}{email}{UI.RESET}? (y/N): ", end="", flush=True)
+                try:
+                    reply = input().strip().lower()
+                    if reply == "y":
+                        _reauthenticate_account(email)
+                except (EOFError, KeyboardInterrupt):
+                    pass
+                continue
+
+        if result[0] is None:
+            print(f"\r     ❌ {result[3]}")
+            continue
+
+        _, tier_label, quota_response = result[:3]
+
+        if not quota_response or "models" not in quota_response:
+            print("     No quota data returned" if lang == "en" else "     无配额数据")
+            continue
+
+        models = quota_response.get("models", {})
+
+        model_groups = {}
+        na_models = []
+        for mid, info in models.items():
+            if mid.startswith(("chat_", "tab_")) or mid == "gpt-oss-120b-medium":
+                continue
+            qi = info.get("quotaInfo", {})
+            frac = qi.get("remainingFraction")
+            if frac is None:
+                frac = 0.0
+            pct = round(frac * 100, 1)
+            entry = model_groups.setdefault(pct, {"mids": [], "reset_times": set()})
+            entry["mids"].append(mid)
+            reset = qi.get("resetTime")
+            if reset:
+                entry["reset_times"].add(reset)
+
+        if not model_groups and not na_models:
+            print("     " + ("All N/A" if lang == "en" else "全部 N/A"))
+            continue
+
+        sorted_groups = sorted(model_groups.items(), key=lambda x: -x[0])
+
+        def _model_key(m):
+            return (0 if m.startswith("claude") else 1 if m.startswith("gemini") else 2, m)
+
+        def _reset_str(reset_times):
+            if not reset_times:
+                return ""
+            rt = next(iter(reset_times))
+            try:
+                dt = datetime.fromisoformat(rt.replace("Z", "+00:00"))
+                diff = dt - datetime.now(timezone.utc)
+                days = diff.total_seconds() / 86400
+                if lang == "en":
+                    return f" (reset in {days:.1f}d)" if days >= 0 else " (resetting)"
                 else:
-                    # Linux terminal emulators
-                    if shutil.which("x-terminal-emulator"):
-                        subprocess.Popen(["x-terminal-emulator", "-e", " ".join(agy_args)], start_new_session=True)
-                    elif shutil.which("gnome-terminal"):
-                        subprocess.Popen(["gnome-terminal", "--"] + agy_args, start_new_session=True)
-                    elif shutil.which("konsole"):
-                        subprocess.Popen(["konsole", "-e", " ".join(agy_args)], start_new_session=True)
-                    elif shutil.which("xfce4-terminal"):
-                        subprocess.Popen(["xfce4-terminal", "-x"] + agy_args, start_new_session=True)
-                    elif shutil.which("xterm"):
-                        subprocess.Popen(["xterm", "-e", " ".join(agy_args)], start_new_session=True)
-                    else:
-                        # Fallback to systemd-run or detached (might fail if no TTY)
-                        subprocess.Popen(agy_args, start_new_session=True, close_fds=True)
-                        print(f"[Restart Helper] Started detached (no terminal emulator found).", file=sys.stderr)
+                    return f" (重置于 {days:.1f}d 后)" if days >= 0 else " (重置中)"
+            except Exception:
+                return ""
 
-        except Exception as e:
-            print(f"[Restart Helper] Failed to start new instance: {e}", file=sys.stderr)
+        for pct, entry in sorted_groups:
+            dot = "🔴" if pct < 10 else "🟡" if pct < 30 else "🟢"
+            mids_sorted = sorted(entry["mids"], key=_model_key)
+            preview = ", ".join(mids_sorted[:3])
+            n = len(mids_sorted)
+            suffix = ", ..." if n > 3 else ""
+            print(f"     {dot} {pct:.1f}%  ({n} model{'s' if n != 1 else ''} - {preview}{suffix}){_reset_str(entry['reset_times'])}")
 
-    def main():
-        parser = argparse.ArgumentParser(description="Restart Antigravity CLI helper")
-        parser.add_argument("--pid", type=int, required=True, help="PID of the process to kill")
-        parser.add_argument("--delay", type=float, default=3.0, help="Delay in seconds before killing")
-        parser.add_argument("--resume-prompt", type=str, default="", help="Prompt to send interactively after restart")
-        args = parser.parse_args()
-        
-        restart_agy(args.pid, args.delay, args.resume_prompt)
+        if na_models:
+            na_sorted = sorted(na_models, key=_model_key)
+            preview = ", ".join(na_sorted[:3])
+            n = len(na_sorted)
+            suffix = ", ..." if n > 3 else ""
+            print(f"     ⚪ N/A  ({n} model{'s' if n != 1 else ''} - {preview}{suffix})")
 
-    main()
+    print()
+    print("=" * 74)
+
 
 def run_quota_api_client():
     #!/usr/bin/env python3
@@ -1874,7 +2264,7 @@ def run_quota_api_client():
     CODE_ASSIST_API_VERSION = "v1internal"
 
     GEMINI_DIR = Path(os.path.expanduser("~/.gemini/antigravity-cli"))
-    OAUTH_CREDS_FILE = GEMINI_DIR / "antigravity-oauth-token"
+    OAUTH_CREDS_FILE = Path.home() / ".gemini" / "oauth_creds.json"
     DATA_FILE = GEMINI_DIR / ".achange_data.json"
 
 
@@ -1909,28 +2299,42 @@ def run_quota_api_client():
 
 
     def load_oauth_token():
-        """Load OAuth access token from credentials file."""
-        if not OAUTH_CREDS_FILE.exists():
-            raise FileNotFoundError(f"OAuth credentials not found: {OAUTH_CREDS_FILE}")
-        
-        with open(OAUTH_CREDS_FILE, 'r', encoding='utf-8') as f:
-            creds = json.load(f)
-        
-        token_obj = creds.get("token", {})
-        access_token = token_obj.get("access_token")
-        expiry = token_obj.get("expiry")
-        
-        # Check if token is expired
-        if expiry:
+        """Load OAuth access token from system keyring."""
+        try:
+            import secretstorage
+            conn = secretstorage.dbus_init()
+            collection = secretstorage.get_default_collection(conn)
+            items = list(collection.search_items(
+                {"service": "gemini", "username": "antigravity"}
+            ))
+            conn.close()
+            if items:
+                secret = items[0].get_secret()
+                if secret:
+                    creds = json.loads(secret)
+                    token = creds.get("token", {})
+                    access_token = token.get("access_token")
+                    expiry = token.get("expiry")
+                    if expiry:
+                        try:
+                            exp_str = expiry.replace("Z", "+00:00")
+                            exp_dt = datetime.fromisoformat(exp_str)
+                            if datetime.now(timezone.utc) > exp_dt:
+                                print("⚠️  Warning: OAuth token may be expired", file=sys.stderr)
+                        except:
+                            pass
+                    return access_token
+        except:
+            pass
+        # Fallback: try file
+        if OAUTH_CREDS_FILE.exists():
             try:
-                exp_str = expiry.replace("Z", "+00:00")
-                exp_dt = datetime.fromisoformat(exp_str)
-                if datetime.now(timezone.utc) > exp_dt:
-                    print("⚠️  Warning: OAuth token may be expired", file=sys.stderr)
+                with open(OAUTH_CREDS_FILE, 'r', encoding='utf-8') as f:
+                    creds = json.load(f)
+                return creds.get("token", {}).get("access_token") or creds.get("access_token")
             except:
                 pass
-        
-        return access_token
+        raise FileNotFoundError(f"OAuth credentials not found in keyring or file")
 
 
     def call_load_code_assist(access_token):
@@ -2267,9 +2671,6 @@ if __name__ == "__main__":
             sys.exit(0)
         elif cmd == "_hook_auto_switch":
             run_quota_auto_switch()
-            sys.exit(0)
-        elif cmd == "_restart_helper":
-            run_restart_helper()
             sys.exit(0)
     
     try:

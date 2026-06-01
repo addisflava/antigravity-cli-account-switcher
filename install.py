@@ -34,6 +34,36 @@ CONFIG = {
 }
 
 
+def install_anti_wrapper():
+    """Install anti wrapper script that auto-restarts agy after account switch."""
+    content = """#!/bin/bash
+RESTART_FLAG="${XDG_RUNTIME_DIR:-/tmp}/agy_restart"
+ARGS=("$@")
+RESTARTED=false
+while true; do
+  if $RESTARTED && [ ${#ARGS[@]} -eq 0 ]; then
+    agy --continue
+  else
+    agy "${ARGS[@]}"
+  fi
+  rc=$?
+  if [ -f "$RESTART_FLAG" ]; then
+    rm -f "$RESTART_FLAG"
+    RESTARTED=true
+    continue
+  fi
+  break
+done
+exit $rc
+"""
+    user_bin = Path.home() / ".local" / "bin"
+    user_bin.mkdir(parents=True, exist_ok=True)
+    target = user_bin / "anti"
+    target.write_text(content)
+    target.chmod(0o755)
+    print(f"[OK] anti wrapper installed: {target}")
+
+
 def create_unix_launcher(gemini_dir, target_script):
     """Create a Unix launcher and expose it from ~/.local/bin/achange."""
     launcher = gemini_dir / "achange"
@@ -171,6 +201,9 @@ def install(lang):
     # Create launcher
     create_unix_launcher(gemini_dir, gemini_dir / "antigravity_cli_auth_manager.py")
 
+    # Install anti wrapper
+    install_anti_wrapper()
+
     # Update hooks.json
     if update_hooks_json(config_dir, gemini_dir / "antigravity_cli_auth_manager.py"):
         print(texts['hook_ok'])
@@ -194,7 +227,6 @@ def install(lang):
                     "threshold": 10,
                     "max_retries": 3,
                     "notify_on_switch": True,
-                    "auto_restart": False,
                     "cache_minutes": 3
                 }
             }
@@ -215,6 +247,7 @@ def install(lang):
     print(texts['msg_cli'])
     print(texts['msg_slash'])
     print(texts['msg_auto'])
+    print("4. Auto-Restart: Run 'anti' instead of 'agy' for instant switch")
     print("=" * 60)
     return True
 
@@ -240,7 +273,8 @@ def uninstall():
         gemini_dir / ".quota_state.json",
         gemini_dir / ".last_quota_error",
         gemini_dir / ".auto_switch_retry_count",
-        user_bin / "achange"
+        user_bin / "achange",
+        user_bin / "anti"
     ]
 
     print("\nRemoving installed files...")

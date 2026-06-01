@@ -1,13 +1,12 @@
-# Antigravity CLI Auth Manager
+# Antigravity CLI Account Switcher
 
 ![Python](https://img.shields.io/badge/python-3.8+-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-yellow.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 ![Architecture](https://img.shields.io/badge/architecture-Monolithic-brightgreen.svg)
 
-**Antigravity CLI Auth Manager** is a deeply customized, ultimate account manager for the Antigravity CLI environment. Not only does it support lightning-fast, seamless switching between multiple Google accounts, but it can also **fully automatically and invisibly rotate** to a backup account when your main account hits Gemini or Claude model API rate limits (429/403 errors), ensuring your AI workflow never gets interrupted!
+**Antigravity CLI Account Switcher** it support lightning-fast, seamless switching between multiple Google accounts, but it can also **fully automatically and invisibly rotate** to a backup account when your main account hits Gemini or Claude model API rate limits (429/403 errors), ensuring your AI workflow never gets interrupted!
 
-> 📖 [中文版](./README-CN.md)
 
 ---
 
